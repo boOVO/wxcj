@@ -4,6 +4,7 @@ import android.app.Application;
 import android.content.Context;
 import android.content.pm.PackageInfo;
 import android.os.Build;
+import android.text.TextUtils;
 import android.util.Log;
 
 import java.lang.reflect.Constructor;
@@ -24,19 +25,23 @@ import io.github.libxposed.api.XposedModuleInterface.PackageReadyParam;
 /**
  * Modern libxposed API 102 entry point for supported WeChat versions.
  *
- * <p>Slim variant: keeps the original message, then inserts a plain native system
- * row saying the peer tried to recall. No clickable locator, no span patching, no
- * writes into the module-owned metadata fields of WeChat's message table.
+ * <p>Keeps the original message on peer recall and inserts a native-style system
+ * notice row without touching module metadata columns or background polling.
  */
 public final class WeChatAntiRecall extends XposedModule {
 
     static final String TARGET_PACKAGE = "com.tencent.mm";
 
-    private static final String TAG = "WeChatAntiRecall";
+    // 控制日常运行日志输出，减少 logcat 特征暴露；排查问题时可临时设为 true
+    private static final boolean VERBOSE_LOG = false;
+    private static final String TAG = "MMRevokeGuard";
+
     private static final String DEFAULT_NOTICE = "\u5bf9\u65b9\u5c1d\u8bd5\u64a4\u56de\u4e00\u6761\u6d88\u606f";
-    private static final int CACHE_LIMIT = 256;
+    private static final String ATTEMPT_SUFFIX = "\u5c1d\u8bd5\u64a4\u56de\u4e00\u6761\u6d88\u606f";
+    private static final int CACHE_LIMIT = 512;
     private static final int TYPE_SYSTEM = 10000;
-    private static final long MARKER_DELAY_MS = 750L;
+    private static final int STATUS_SYSTEM_DEFAULT = 6;
+    private static final long MARKER_DELAY_MS = 650L;
 
     private final AtomicBoolean attachHookInstalled = new AtomicBoolean(false);
     private final AtomicBoolean businessHooksInstalled = new AtomicBoolean(false);
@@ -53,17 +58,19 @@ public final class WeChatAntiRecall extends XposedModule {
             detach();
             return;
         }
-        info("module loaded in main process; framework=" + getFrameworkName()
-                + ' ' + getFrameworkVersion() + " api=" + getApiVersion());
+        debug("loaded in main process; api=" + getApiVersion());
     }
 
     @Override
     public void onPackageReady(PackageReadyParam param) {
-        if (!mainProcess || !TARGET_PACKAGE.equals(param.getPackageName())
+        if (!mainProcess
+                || !TARGET_PACKAGE.equals(param.getPackageName())
                 || !param.isFirstPackage()) {
             return;
         }
-        if (!attachHookInstalled.compareAndSet(false, true)) return;
+        if (!attachHookInstalled.compareAndSet(false, true)) {
+            return;
+        }
 
         try {
             Method attach = Application.class.getDeclaredMethod("attach", Context.class);
@@ -71,105 +78,131 @@ public final class WeChatAntiRecall extends XposedModule {
             hook(attach)
                     .setPriority(XposedInterface.PRIORITY_HIGHEST)
                     .setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
-                    .setId("wechat-antirecall.application-attach")
                     .intercept(chain -> {
                         Object result = chain.proceed();
-                        installBusinessHooks((Context) chain.getArg(0), param.getClassLoader());
+                        Object arg0 = chain.getArg(0);
+                        if (arg0 instanceof Context) {
+                            installBusinessHooks((Context) arg0, param.getClassLoader());
+                        }
                         return result;
                     });
-            info("deterministic attach boundary armed; no delayed protection window");
         } catch (Throwable error) {
-            failure("failed to hook Application.attach", error);
+            failure("attach hook failed", error);
         }
     }
 
     private void installBusinessHooks(Context context, ClassLoader loader) {
-        if (!businessHooksInstalled.compareAndSet(false, true)) return;
+        if (!businessHooksInstalled.compareAndSet(false, true)) {
+            return;
+        }
         try {
             Context appContext = context.getApplicationContext();
-            PackageInfo info = appContext.getPackageManager()
-                    .getPackageInfo(TARGET_PACKAGE, 0);
+            if (appContext == null || loader == null) {
+                return;
+            }
+            PackageInfo info = appContext.getPackageManager().getPackageInfo(TARGET_PACKAGE, 0);
             long versionCode = Build.VERSION.SDK_INT >= Build.VERSION_CODES.P
-                    ? info.getLongVersionCode() : info.versionCode;
-            info("loading for WeChat " + info.versionName + " (" + versionCode + ")");
+                    ? info.getLongVersionCode()
+                    : info.versionCode;
+
             SupportedVersions.VersionSpec spec =
                     SupportedVersions.find(info.versionName, versionCode);
             if (spec == null) {
-                info("unsupported version; business hooks are not installed");
+                debug("unsupported version: " + info.versionName + " (" + versionCode + ")");
                 return;
             }
 
             ReflectionCache cache = ReflectionCache.resolve(loader, spec);
             reflection = cache;
             hookRevokeHandler(cache);
-            info("hook installed at Application.attach for WeChat "
-                    + SupportedVersions.summary() + ": recall path");
+            debug("business hook ready for " + info.versionName);
         } catch (Throwable error) {
-            failure("business hook installation failed", error);
+            failure("install business hooks failed", error);
         }
     }
 
-    /**
-     * Intercepts WeChat's recall consumer, keeps the local copy of the message and
-     * inserts a native system row instead of letting WeChat overwrite it.
-     */
     private void hookRevokeHandler(ReflectionCache cache) {
         hook(cache.revokeMethod)
                 .setPriority(10_000)
                 .setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
-                .setId("wechat-antirecall.revoke")
                 .intercept(chain -> {
                     RecallContext recall;
                     try {
-                        String talker = (String) chain.getArg(0);
-                        long serverId = ((Number) chain.getArg(1)).longValue();
+                        Object arg0 = chain.getArg(0);
+                        Object arg1 = chain.getArg(1);
+                        if (!(arg0 instanceof String) || !(arg1 instanceof Number)) {
+                            return chain.proceed();
+                        }
+
+                        String talker = (String) arg0;
+                        long serverId = ((Number) arg1).longValue();
+                        if (TextUtils.isEmpty(talker) || serverId == 0L) {
+                            return chain.proceed();
+                        }
+
                         Object storage = cache.getMessageStorage();
-                        Object original = invoke(cache.storageFindMessage, storage,
-                                talker, serverId);
-                        long localId = number(invoke(cache.messageGetId, original)).longValue();
-                        if (localId == 0) {
-                            info("revoke target not found serverId=" + serverId);
+                        if (storage == null) {
                             return chain.proceed();
                         }
 
-                        int type = number(invoke(cache.messageGetType, original)).intValue();
-                        boolean nativeRevokeProcessed = Boolean.TRUE.equals(
+                        Object original = invoke(cache.storageFindMessage, storage, talker, serverId);
+                        if (original == null) {
+                            return chain.proceed();
+                        }
+
+                        long localId = number(invoke(cache.messageGetId, original), 0L).longValue();
+                        if (localId == 0L) {
+                            return chain.proceed();
+                        }
+
+                        int type = number(invoke(cache.messageGetType, original), 0).intValue();
+                        boolean nativeProcessed = Boolean.TRUE.equals(
                                 invoke(cache.messageIsNativeRevokeProcessed, original));
-                        if (nativeRevokeProcessed || isNativeRecallType(type)) {
-                            info("native/self revoke already processed localId=" + localId
-                                    + " type=" + type + "; native handling preserved");
+                        if (nativeProcessed || isNativeRecallType(type)) {
                             return chain.proceed();
                         }
 
-                        int isSend = number(invoke(cache.messageIsSend, original)).intValue();
+                        int isSend = number(invoke(cache.messageIsSend, original), 0).intValue();
                         if (isSend != 0) {
-                            info("self revoke identified localId=" + localId
-                                    + "; native handling preserved");
                             return chain.proceed();
                         }
 
-                        long createTime = number(invoke(
-                                cache.messageGetCreateTime, original)).longValue();
-                        recall = new RecallContext(talker, serverId, localId, createTime,
-                                buildRecallNotice((String) chain.getArg(3)));
+                        long createTime = number(
+                                invoke(cache.messageGetCreateTime, original),
+                                System.currentTimeMillis()).longValue();
+
+                        String replacement = (chain.getArgs().length > 3 && chain.getArg(3) instanceof String)
+                                ? (String) chain.getArg(3)
+                                : null;
+
+                        recall = new RecallContext(
+                                talker,
+                                serverId,
+                                localId,
+                                createTime,
+                                buildRecallNotice(replacement)
+                        );
                     } catch (Throwable error) {
-                        failure("revoke inspection failed; native handling preserved", error);
+                        failure("inspect revoke failed; fallback to native", error);
                         return chain.proceed();
                     }
 
-                    // The protocol event is already parsed; skip only the destructive
-                    // local overwrite, then insert the notice outside the sync locks.
-                    info("revoke identified localId=" + recall.localId
-                            + " serverId=" + recall.serverId
-                            + "; local overwrite skipped");
-                    try {
-                        finalizer.schedule(() -> finalizeRecall(recall),
-                                MARKER_DELAY_MS, TimeUnit.MILLISECONDS);
-                    } catch (Throwable error) {
-                        failure("recall notice scheduling failed", error);
-                    }
+                    // 仅跳过本地销毁/覆盖原消息，在独立延迟任务中补写系统提示行
+                    scheduleNotice(recall);
                     return null;
                 });
+    }
+
+    private void scheduleNotice(RecallContext recall) {
+        String key = markerKey(recall);
+        if (insertedMarkers.contains(key)) {
+            return;
+        }
+        try {
+            finalizer.schedule(() -> finalizeRecall(recall), MARKER_DELAY_MS, TimeUnit.MILLISECONDS);
+        } catch (Throwable error) {
+            failure("schedule notice failed", error);
+        }
     }
 
     private static boolean isNativeRecallType(int type) {
@@ -181,13 +214,15 @@ public final class WeChatAntiRecall extends XposedModule {
             insertNoticeOnce(recall);
         } catch (Throwable error) {
             insertedMarkers.remove(markerKey(recall));
-            failure("recall notice insertion failed", error);
+            failure("insert notice failed", error);
         }
     }
 
     private void insertNoticeOnce(RecallContext recall) throws Throwable {
         String key = markerKey(recall);
-        if (!insertedMarkers.add(key)) return;
+        if (!insertedMarkers.add(key)) {
+            return;
+        }
         ReflectionCache cache = reflection;
         if (cache == null) {
             insertedMarkers.remove(key);
@@ -195,46 +230,42 @@ public final class WeChatAntiRecall extends XposedModule {
         }
 
         Object marker = cache.messageConstructor.newInstance();
+        long noticeTime = Math.max(System.currentTimeMillis(), recall.createTime + 1L);
+
         invoke(cache.messageSetTalker, marker, recall.talker);
         invoke(cache.messageSetContent, marker, recall.noticeText);
         invoke(cache.messageSetType, marker, TYPE_SYSTEM);
-        invoke(cache.messageSetCreateTime, marker,
-                Math.max(System.currentTimeMillis(), recall.createTime + 1));
+        invoke(cache.messageSetCreateTime, marker, noticeTime);
         invoke(cache.messageSetIsSend, marker, 0);
-        invoke(cache.messageSetStatus, marker, 6);
+        invoke(cache.messageSetStatus, marker, STATUS_SYSTEM_DEFAULT);
 
-        long insertedId = number(invoke(cache.insertMessage, null, marker)).longValue();
-        if (insertedId > 0) {
-            info("recall notice inserted localId=" + insertedId
-                    + " for serverId=" + recall.serverId);
+        long insertedId = number(invoke(cache.insertMessage, null, marker), -1L).longValue();
+        if (insertedId > 0L) {
+            debug("notice inserted for serverId=" + recall.serverId);
         } else {
             insertedMarkers.remove(key);
-            info("recall notice insert failed for serverId=" + recall.serverId);
         }
     }
 
     private static String markerKey(RecallContext recall) {
-        return Integer.toHexString(recall.talker.hashCode()) + ':' + recall.serverId;
+        return recall.talker + ':' + recall.serverId;
     }
 
-    /**
-     * Reuses WeChat's own wording ("张三撤回了一条消息" -> "张三尝试撤回一条消息") so
-     * the notice reads like a native system row.
-     */
     private static String buildRecallNotice(String nativeReplacement) {
-        if (nativeReplacement == null || nativeReplacement.isEmpty()) {
+        if (TextUtils.isEmpty(nativeReplacement)) {
             return DEFAULT_NOTICE;
         }
+        String trimmed = nativeReplacement.trim();
         String[] revokePhrases = {
                 "\u64a4\u56de\u4e86\u4e00\u6761\u6d88\u606f",
                 "\u64a4\u56de\u4e00\u6761\u6d88\u606f",
                 "\u64a4\u56de"
         };
         for (String phrase : revokePhrases) {
-            int index = nativeReplacement.indexOf(phrase);
-            if (index >= 0) {
-                return nativeReplacement.substring(0, index)
-                        + "\u5c1d\u8bd5\u64a4\u56de\u4e00\u6761\u6d88\u606f";
+            int idx = trimmed.indexOf(phrase);
+            if (idx >= 0) {
+                String actor = trimmed.substring(0, idx).trim();
+                return TextUtils.isEmpty(actor) ? DEFAULT_NOTICE : actor + ATTEMPT_SUFFIX;
             }
         }
         return DEFAULT_NOTICE;
@@ -242,37 +273,41 @@ public final class WeChatAntiRecall extends XposedModule {
 
     private static ScheduledExecutorService createFinalizer() {
         return Executors.newSingleThreadScheduledExecutor(runnable -> {
-            Thread thread = new Thread(runnable, "wechat-anti-recall-finalizer");
+            Thread thread = new Thread(runnable, "mm-revoke-worker");
             thread.setDaemon(true);
             return thread;
         });
     }
 
-    private void info(String message) {
-        log(Log.INFO, TAG, message);
-    }
-
-    private void failure(String message, Throwable error) {
-        log(Log.ERROR, TAG, message, error);
-    }
-
-    private static Number number(Object value) {
-        return (Number) value;
-    }
-
-    private static Object invoke(Method method, Object receiver, Object... args)
-            throws Throwable {
-        try {
-            return method.invoke(receiver, args);
-        } catch (InvocationTargetException error) {
-            throw error.getCause();
+    private void debug(String message) {
+        if (VERBOSE_LOG) {
+            log(Log.DEBUG, TAG, message);
         }
     }
 
-    /** Lazily resolved WeChat internals for the matched build. */
+    private void failure(String message, Throwable error) {
+        if (VERBOSE_LOG) {
+            log(Log.ERROR, TAG, message, error);
+        } else {
+            log(Log.ERROR, TAG, message + ": " + error.getClass().getSimpleName());
+        }
+    }
+
+    private static Number number(Object value, Number fallback) {
+        return (value instanceof Number) ? (Number) value : fallback;
+    }
+
+    private static Object invoke(Method method, Object receiver, Object... args) throws Throwable {
+        try {
+            return method.invoke(receiver, args);
+        } catch (InvocationTargetException error) {
+            Throwable cause = error.getCause();
+            throw cause != null ? cause : error;
+        }
+    }
+
     private static final class ReflectionCache {
         final Constructor<?> messageConstructor;
-
         final Method coreGetInstance;
         final Method coreGetStorage;
         final Method storageFindMessage;
@@ -300,7 +335,6 @@ public final class WeChatAntiRecall extends XposedModule {
             Class<?> envelopeClass = load(loader, spec.envelopeClass);
 
             messageConstructor = constructor(messageClass);
-
             coreGetInstance = method(coreClass, spec.coreGetInstance);
             coreGetStorage = method(coreGetInstance.getReturnType(), spec.coreGetStorage);
             storageFindMessage = method(messageStorageClass, spec.storageFindMessage,
@@ -328,7 +362,7 @@ public final class WeChatAntiRecall extends XposedModule {
 
         Object getMessageStorage() throws Throwable {
             Object core = invoke(coreGetInstance, null);
-            return invoke(coreGetStorage, core);
+            return core != null ? invoke(coreGetStorage, core) : null;
         }
 
         private static Class<?> load(ClassLoader loader, String name)
@@ -407,22 +441,24 @@ public final class WeChatAntiRecall extends XposedModule {
             this.limit = limit;
         }
 
+        synchronized boolean contains(K key) {
+            return values.containsKey(key);
+        }
+
         synchronized boolean add(K key) {
-            if (values.containsKey(key)) return false;
+            if (values.containsKey(key)) {
+                return false;
+            }
             values.put(key, Boolean.TRUE);
-            trim(values, limit);
+            while (values.size() > limit) {
+                K eldest = values.keySet().iterator().next();
+                values.remove(eldest);
+            }
             return true;
         }
 
         synchronized void remove(K key) {
             values.remove(key);
-        }
-    }
-
-    private static <K, V> void trim(LinkedHashMap<K, V> values, int limit) {
-        while (values.size() > limit) {
-            K eldest = values.keySet().iterator().next();
-            values.remove(eldest);
         }
     }
 }
