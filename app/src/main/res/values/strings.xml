@@ -1,0 +1,4 @@
+<resources>
+    <string name="app_name">微信防撤回</string>
+    <string name="xposed_description">保留被撤回的原消息，并插入“xxx 尝试撤回一条消息”提示。仅适配微信 8.0.80 (3202)。</string>
+</resources>

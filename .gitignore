@@ -1,0 +1,40 @@
+.gradle/
+**/build/
+.idea/
+*.iml
+local.properties
+.externalNativeBuild/
+**/.cxx/
+
+# Signing material and local secrets
+.env
+.env.*
+!.env.example
+signing-private/
+keystore.properties
+!keystore.properties.example
+*.jks
+*.keystore
+*.p12
+*.pfx
+*.pem
+*.key
+
+# Root Markdown is private by default; README is public.
+/*.md
+!/README.md
+
+# Local release artifacts
+history-apks/
+analysis/
+*.apk
+*.aab
+*-source.zip
+dist/
+
+# Local maintenance notes
+/XPOSED_UPDATE.md
+
+# OS files
+.DS_Store
+Thumbs.db
