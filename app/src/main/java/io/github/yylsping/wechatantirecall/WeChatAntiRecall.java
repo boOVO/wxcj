@@ -12,6 +12,7 @@ import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Method;
 import java.lang.reflect.Modifier;
 import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
@@ -171,8 +172,10 @@ public final class WeChatAntiRecall extends XposedModule {
                                 invoke(cache.messageGetCreateTime, original),
                                 System.currentTimeMillis()).longValue();
 
-                        String replacement = (chain.getArgs().length > 3 && chain.getArg(3) instanceof String)
-                                ? (String) chain.getArg(3)
+                        List<Object> args = chain.getArgs();
+                        String replacement = (args != null && args.size() > 3
+                                && args.get(3) instanceof String)
+                                ? (String) args.get(3)
                                 : null;
 
                         recall = new RecallContext(
@@ -258,7 +261,6 @@ public final class WeChatAntiRecall extends XposedModule {
         String trimmed = nativeReplacement.trim();
         String[] revokePhrases = {
                 "\u64a4\u56de\u4e86\u4e00\u6761\u6d88\u606f",
-                "\u64a4\u56de\u4e00\u6761\u6d88\u606f",
                 "\u64a4\u56de"
         };
         for (String phrase : revokePhrases) {
@@ -341,7 +343,7 @@ public final class WeChatAntiRecall extends XposedModule {
                     String.class, long.class);
             messageGetId = method(messageClass, "getMsgId");
             messageGetType = method(messageClass, "getType");
-            messageGetCreateTime = method(messageClass, spec.messageGetCreateTime);
+            messageGetCreateTime = method(messageClass, "getCreateTime");
             messageIsNativeRevokeProcessed = method(messageClass,
                     spec.messageIsNativeRevokeProcessed);
             messageIsSend = method(messageClass, spec.messageIsSend);
